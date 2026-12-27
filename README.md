@@ -1,130 +1,99 @@
-# 🥗 Token-Diet v3.0: Production-Ready LLM Prompt Optimization Framework
+# Token-Diet v3.0: LLM Prompt Optimization Framework
 
-**Token-Diet v3.0** is a comprehensive, production-grade framework designed to minimize token consumption in Large Language Model (LLM) prompts without sacrificing output quality. It evolves from a collection of techniques into a **structured pipeline** with engineering guardrails and measurable outcomes. By integrating linguistic, algorithmic, and architectural patterns, Token-Diet enables up to **20x reduction** in token usage, significantly lowering API costs and improving inference latency.
+Token-Diet is a document-only framework for reducing the tokens sent to a large language model (LLM) while keeping the instructions, facts, and constraints the model actually needs. It is a structured pipeline of techniques — retrieval pruning, caching, model routing, structured state, and careful prose compression — with guardrails and measurement built in.
 
----
+This repository contains documentation and a template, not runnable code. There are no benchmark results in this repository yet, so this README makes no measured claim about how much reduction you will get. Savings depend on your workload: how much retrieved context you currently send, how much of your prompt repeats between calls, and whether simpler tasks can go to a smaller model. Measure on your own traffic before and after, using the fields listed under Measurement below.
 
-## 🚀 Key Innovations in v3.0
+## The pipeline
 
-### 1. ⚙️ Optimized Execution Flow (Order Matters)
-Token-Diet v3.0 introduces a strict, optimized pipeline for token processing:
+Order matters. Remove waste first, compress last:
 
 `Query → Retrieve → Prune → Cache → Route → Build Prompt → Compress → Call LLM → Measure → Update State`
 
-This order ensures maximum efficiency by eliminating waste early (Pruning) before costly decisions like caching or routing, and applying linguistic compression as a final, surgical step.
+1. **Retrieve and prune.** Before assembling the prompt, deduplicate retrieved passages, trim sentences that do not bear on the query, and keep only the top-ranked passages. Context that never enters the prompt costs nothing and cannot distract the model.
+2. **Cache.** Keep static system prompts and reusable instruction blocks identical between calls so provider-side prompt caching can reuse them where supported.
+3. **Route.** Send simple, well-specified tasks to a smaller or cheaper model and reserve the largest model for tasks that need it. Decide the routing rule in advance and log which model handled each request.
+4. **Batch.** Group independent tool calls and data operations instead of paying a round-trip for each one.
+5. **Keep structured state.** Carry conversation state as structured JSON — facts, constraints, open tasks — instead of resending a growing prose summary. Regenerate the state when facts change, rather than appending indefinitely.
+6. **Compress prose last.** Shorten wording only after the steps above, and only in ordinary prose.
+7. **Measure.** Record the fields below for every request so changes are judged on numbers from your own workload, not on rules of thumb.
+8. **Guard.** If output quality drops or you are unsure which step caused it, disable steps one at a time and re-measure.
 
-### 2. ✂️ Retrieval Pruning (Highest ROI)
-Never send unnecessary tokens to your LLM. This new feature implements a robust pruning pipeline (`dedupe → sentence-trim → topK`) to filter irrelevant context from retrieval results.
-*   **Impact**: Achieves **30–60% token reduction** at the source, with zero quality loss if implemented correctly.
-*   **Benefit**: Significantly reduces input context before it even reaches the LLM, maximizing the value of each token.
+## Guardrails
 
-### 3. 🧠 Stateful Memory (Structured Context Management)
-Replaces naive conversational summarization with **structured JSON state**. This allows the LLM to reason over precise facts and constraints, preventing 
-context drift and ensuring accurate reasoning.
-*   **Mechanism**: State is structured as JSON (`facts`, `constraints`, `open_tasks`) with clear regeneration triggers.
+Do not compress or rewrite:
 
-### 4. 🔪 Surgical Linguistic Compression (Last-Mile Only)
-While retaining the power of "Caveman Ultra," v3.0 refines its application as a **last-mile optimization**. Crucially, it introduces **strict guardrails**:
-*   **DO NOT compress**: Code, JSON schemas, legal/safety text, URLs, or identifiers.
-*   **Benefit**: ~15% token reduction on prose prompts, applied safely and surgically to prevent syntax errors or semantic loss.
+- Code
+- JSON schemas or other structured formats
+- Legal, safety, or compliance text
+- URLs, identifiers, numbers, or quoted text where exact wording matters
 
-### 5. 🛡️ Engineering Guardrails & Quantitative Measurement
-v3.0 treats token optimization as an engineering discipline. It mandates:
-*   **Tracking**: `tokens_in`, `tokens_out`, `latency_ms`, `cache_hit_rate`, `cost_usd` per request.
-*   **Alerts**: Proactive notifications for context bloat, low cache hit rates, or cost spikes.
-*   **Safety Guards**: A framework to diagnose and recover from common issues like quality drops, hallucinations, or over-pruning, with a "Golden Rule": *If unsure, disable and rerun to measure the difference.*
+Compression that changes meaning is not a saving. When in doubt, keep the original text and save tokens by pruning context instead.
 
----
+## Measurement
 
-## 📊 Framework Comparison
+Track, per request where your provider exposes them:
 
-| Feature | Caveman Skill | Token-Diet v2.0 | Token-Diet v3.0 (Current) |
-| :--- | :--- | :--- | :--- |
-| **Primary Focus** | Linguistic Compression | Ad-hoc Optimization Techniques | **Production-Ready Pipeline** |
-| **Execution** | Manual / Ad-hoc | Manual / Ad-hoc | **Structured & Ordered** |
-| **Context Mgmt** | None | Rolling Summarization | **Retrieval Pruning + Stateful Memory** |
-| **Compression** | Aggressive (Prose) | Aggressive (Prose) | **Surgical (Last-Mile)** |
-| **Safety** | None | Basic Checklist | **Engineering Guardrails & Alerts** |
-| **Measurement** | None | Qualitative | **Quantitative (Metrics-Driven)** |
-| **Typical Reduction** | ~75% (on prose) | ~20x (ideal conditions) | **~50-80% (realistic, stable)** |
+- `tokens_in`
+- `tokens_out`
+- `latency_ms`
+- `cache_hit_rate`
+- `cost_usd`
+- Which model handled the request, and which pipeline steps were active
 
----
+Compare the same workload with and without each step. Report quality alongside cost: a cheaper prompt that produces worse answers is not an improvement. Until results like these are published here, treat any percentage reduction you see quoted for this framework — including in older versions of this README — as an unmeasured target, not a result.
 
-## 📈 Effectiveness & ROI (v3.0 Realistic)
+## Quickstart
 
-Token-Diet v3.0 delivers **multiplicative** benefits, leading to significant cost and latency improvements while maintaining output quality.
+No installation is required; this is a set of documents and a template you adapt to your own stack.
 
-| Metric | Target | Conditions |
-| :--- | :--- | :--- |
-| **Token Reduction** | **50–80%** | All 9 steps applied in order |
-| **Latency** | **↓20–50%** | Caching + routing active |
-| **Cost** | **↓40–75%** | Routing to smaller models + cache hits >70% |
-| **Quality** | **Stable** | Guards enforced; no compression on code/schema/legal |
+1. Read [SKILL.md](SKILL.md) for the full pipeline specification, or [USAGE.md](USAGE.md) for a step-by-step implementation guide.
+2. Start from [templates/example_template.txt](templates/example_template.txt) and shape your prompt into cached system text, pruned context, structured state, and the task itself.
+3. Apply one pipeline step at a time to a representative set of your own requests, starting with retrieval pruning.
+4. Log the measurement fields above before and after each step, and keep only the steps that reduce cost without hurting output quality on your workload.
 
-**Typical Breakdown:**
-*   **Pruning**: 30–40% reduction (Highest impact on RAG).
-*   **Caching**: 20–30% reduction (if reuse >50%).
-*   **Routing**: 30–50% cost reduction (simple tasks to cheap model).
-*   **Compression**: 10–15% reduction (prose only).
+### Worked example
 
----
+The example below is illustrative only. It shows the shape of a change, not a measured token saving; actual token counts vary by tokenizer and model.
 
-## 🛠️ Usage Checklist
+Before — one long prose instruction, 54 words:
 
-1.  **Retrieve & Prune**: Filter irrelevant context before prompt assembly.
-2.  **Cache**: Identify and cache static system prompts and reusable blocks.
-3.  **Route**: Direct tasks to the most cost-effective LLM based on complexity.
-4.  **Batch**: Group tool calls and data operations to reduce API round-trips.
-5.  **Stateful Memory**: Use structured JSON for dynamic context, regenerating as needed.
-6.  **Compress**: Apply linguistic compression only as a last-mile step on safe text.
-7.  **Measure**: Implement comprehensive tracking for tokens, latency, and cost.
-8.  **Guard**: Establish safety guardrails and alerts to prevent silent failures.
-
----
-
-## 🚀 Integration
-
-To leverage the Token-Diet skill in your AI workflows, follow these integration guidelines:
-
-### For Manus Agents
-
-Manus agents can directly utilize the Token-Diet skill by referencing its name. When you want to apply token reduction techniques, simply invoke the skill with the `/token-diet` command, followed by your prompt or specific instructions. The agent will automatically apply the defined strategies (e.g., Caveman Ultra, caching, summarization) to optimize token usage.
-
-**Example Usage within Manus:**
-
-```
-/token-diet Analyze the provided log data for anomalies and summarize key findings concisely.
+```text
+Please could you carefully review all of the following background information and then tell me, in a clear and detailed way, which of these customer orders look unusual, and please also explain your reasoning step by step and return the answer as JSON with the order id and the reason for each unusual order.
 ```
 
-### For Claude and Other LLMs (via PCodec/Gateway)
+After — task, output format, and pruned context separated, 15 words of instruction:
 
-For direct integration with Claude or other LLMs, the Token-Diet principles are best applied at the gateway or orchestration layer using the PCodec (Prompt-Codec) mechanism. This involves an intermediary service that intercepts and transforms prompts before sending them to the LLM.
-
-1.  **Implement a Gateway**: Set up a proxy or gateway service that sits between your application and the LLM API.
-2.  **Apply PCodec Rules**: Configure the gateway to apply the Token-Diet's PCodec rules. This means defining short codes (e.g., `R1`, `S1`) that expand into full, but optimized, instructions or schema definitions.
-3.  **Integrate Advanced Techniques**: The gateway can also manage prompt caching, rolling summarization, tool call batching, and conditional model routing before the prompt reaches the LLM.
-
-**Example Prompt (after gateway processing):**
-
-```
-User: R1: Analyze data. Summarize. S1: JSON output.
+```text
+Task: flag unusual orders.
+Output: JSON list of {order_id, reason}.
+Context: [pruned order records only]
 ```
 
-(Where `R1` expands to a Caveman Ultra compressed instruction and `S1` ensures a structured JSON output.)
+What changed: polite filler and repeated instructions were removed, the output format was stated once and exactly, and the context placeholder makes clear that only the relevant order records are sent — not the full background material. In a real system you would then measure tokens in, tokens out, latency, and answer quality on your own orders before keeping the change.
 
----
+## Using Token-Diet with an agent or gateway
 
-## 🧑‍💻 Author
+- **Agent skills:** [SKILL.md](SKILL.md) is written as a self-contained skill specification. Load or reference it in any agent framework that supports skill-style instruction files, then invoke it when optimizing prompts, context, or API cost.
+- **Gateway or orchestration layer:** Apply the pipeline where prompts are assembled — prune retrieved context, reuse cached static blocks, route by task difficulty, and log the measurement fields — so every caller benefits without changing application code.
+- **Manually:** Use the quickstart and template above as a checklist when writing or reviewing a prompt.
 
-*   **Name**: Vijay Dixon
-*   **Email**: [vijaydixon2026+aitools@gmail.com](mailto:vijaydixon2026+aitools@gmail.com)
+## Repository contents
 
----
+- [README.md](README.md) — this overview
+- [SKILL.md](SKILL.md) — the full Token-Diet v3.0 specification
+- [USAGE.md](USAGE.md) — detailed usage and implementation guide
+- [templates/example_template.txt](templates/example_template.txt) — prompt assembly template
+- [CHANGELOG.md](CHANGELOG.md) — notable changes, starting with the unreleased section
+- [LICENSE](LICENSE) — MIT licence text
 
-## 📜 License
+## Status and limitations
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+- Document-only: no code, tests, or benchmark suite are included yet.
+- No measured reduction, latency, or cost figures are claimed. Earlier versions of this README quoted target ranges; those were not backed by published measurements and have been removed pending real benchmarks.
+- Results will vary by workload, model, tokenizer, and provider caching behaviour.
+- Contributions of reproducible benchmarks — workload description, before-and-after token counts, cost, latency, and a quality check — are especially welcome.
 
----
+## License
 
-#LLMOptimization #TokenReduction #PromptEngineering #AICostSavings #LLMEfficiency #AgenticAI #GenerativeAI #AI #MachineLearning #DeepLearning #NLP #PromptCompression #ContextManagement #AIDevelopment
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
