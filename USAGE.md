@@ -1,157 +1,158 @@
-# 📚 Token-Diet v3.0: Detailed Usage Guide
+# Token-Diet v3.0: Usage Guide (reference)
 
-This guide provides comprehensive instructions on how to implement and leverage the **Token-Diet v3.0** framework to optimize your Large Language Model (LLM) workflows. By following these steps, you can significantly reduce token usage, lower API costs, improve latency, and enhance the reliability of your AI applications.
+The aim is a lower LLM bill: cost per correct answer. Reducing tokens is one lever toward that, alongside caching and model routing, which cut the price per token without cutting tokens at all.
 
----
+```
+cost ≈ (input tokens × input price) + (output tokens × output price)
+       − cache discounts, at the model tier actually used, retries included
+```
 
-## 1. Understanding the Execution Flow (Order Matters)
+A change that cuts tokens but forces a pricier model, a retry, or a wrong answer raises the bill.
 
-Token-Diet v3.0 operates on a strict, optimized pipeline. Adhering to this order is crucial for maximizing efficiency and preventing unintended side effects.
+[SKILL.md](SKILL.md) is the slim core: load it for review work. This file is the reference: load it only when implementing or tuning a step, so the detail does not itself become a recurring token cost. [README.md](README.md) is the overview.
+
+There is no runnable code and no benchmark suite in this repository, and this guide claims no measured saving. How much you save depends on your workload: how much retrieved context you currently send, how much of your prompt repeats between calls, and whether simpler tasks can go to a smaller model. Measure before and after each step on your own traffic.
+
+Keep the levers separate throughout, and judge all of them on cost per correct answer:
+
+- Tokens sent, reduced by pruning, structured state, batching, and prose compression.
+- Price per token, reduced by caching and routing. Neither reduces the tokens sent.
+- Latency, which may or may not fall. It is a side effect to measure, not the aim.
+
+## 1. The execution flow
+
+Order matters. Remove waste first, compress last:
 
 `Query → Retrieve → Prune → Cache → Route → Build Prompt → Compress → Call LLM → Measure → Update State`
 
-**Key Principle**: Eliminate unnecessary tokens as early as possible. Compression is a final, surgical step applied only after safety checks.
+Apply one step at a time to a representative set of your own requests, starting with whichever lever your baseline says dominates the bill: usually unpruned context, an uncached static prompt, or simple tasks on the largest model. Keep only the steps that reduce cost per correct answer on your workload.
 
----
+## 2. Step by step
 
-## 2. Step-by-Step Implementation
+### 2.1 Query
 
-### 2.1. Query (Q)
+The user request or system trigger that starts the interaction. Write down what a correct answer needs before deciding what context to send.
 
-This is the initial user request or system trigger that kicks off the LLM interaction. It can be a natural language query, a structured command, or an event.
+### 2.2 Retrieve
 
-### 2.2. Retrieve
+Fetch candidate information from your knowledge base — vector database, internal documents, web search — based on the query. Retrieval quality caps everything downstream: pruning cannot recover a passage that was never retrieved.
 
-Fetch relevant information from your knowledge base (e.g., vector database, internal documents, web search) based on the `Query`.
+### 2.3 Prune
 
-*   **Action**: Perform your standard RAG (Retrieval Augmented Generation) retrieval process.
-*   **Output**: A collection of raw text chunks or documents.
+Filter retrieved context before it enters the prompt. Context that never enters the prompt costs nothing and cannot distract the model.
 
-### 2.3. Prune (Retrieval Pruning - Highest ROI)
+Pipeline: `query → retrieve candidates → dedupe → sentence-trim → keep top-ranked passages`
 
-Before sending retrieved context to the LLM, aggressively filter out irrelevant or redundant information. This is the most impactful step for token reduction.
+- Dedupe: remove near-duplicate passages. Choose a similarity threshold for your corpus, record it, and check what it removes. There is no universal value.
+- Sentence-trim: keep sentences containing query terms or answer-bearing context, plus surrounding sentences where removal would change meaning.
+- Budget: set a context token budget from the task, and record it. Do not copy a cap from another system. Short factual answers need little context; analysis and code review need more. Tighten the budget only while answer quality holds on your test questions.
+- Fallback: if pruning leaves too little relevant context, retrieve more candidates and prune again. Thin context is a retrieval failure, not a saving.
 
-*   **Pipeline**: `query → embed → topK(20) → dedupe → sentence-trim → topK(5–8)`
-    *   **Dedupe**: Remove near-duplicate chunks (e.g., >85% similarity using embedding comparison).
-    *   **Sentence-Trim**: Keep only sentences within chunks that contain query terms or are highly relevant to the answer.
-    *   **Hard Cap**: Ensure the total pruned context is ≤1200 tokens.
-    *   **Fallback**: If pruning yields <5 relevant chunks, fetch 5 more before re-pruning.
-*   **Benefit**: 30–60% token reduction without quality loss.
+### 2.4 Cache
 
-### 2.4. Cache (Smart Caching - Implement Early)
+Divide the prompt by how often each block changes:
 
-Identify and cache static or frequently reused prompt components. This avoids sending the same tokens repeatedly.
+- Static: system instructions, personas, global rules, JSON schemas, tool definitions, static few-shot examples.
+- Dynamic: pruned context and current state.
+- User input: the current request.
 
-*   **Split Prompt**: Conceptually divide your prompt into:
-    *   `[STATIC_SYS]`: System instructions, personas, global rules.
-    *   `[DYNAMIC_CTX]`: Pruned context, current state.
-    *   `[USER_INPUT]`: The immediate user query.
-*   **Cache Candidates**: System instructions, JSON schemas, tool definitions, static few-shot examples.
-*   **Decision Rule**: Cache a block if it's likely to be reused in the next `N` requests (e.g., `N=5`). Otherwise, inline it.
-*   **Implementation**: Utilize API-level caching features (e.g., Anthropic's `cache_control: {"type": "ephemeral"}`).
+Keep static blocks identical between calls so provider-side prompt caching can reuse them, where supported. Follow your provider's current caching documentation for syntax, minimum block sizes, and expiry; these differ between providers and change over time. Cache a block only if it will be reused soon enough to be worth it, and measure the cache hit rate from provider usage fields where available.
 
-### 2.5. Route (Conditional Routing - Cheap-First Model Selection)
+### 2.5 Route
 
-Dynamically select the most cost-effective LLM based on the complexity and type of the current task.
+Select the model by task type, decided in advance:
 
-*   **Decision Tree**: 
-    *   If task is `format`, `extract`, `classify`, `summarize` → use a small, fast model (e.g., Haiku, GPT-4o-mini, Gemini-Flash).
-    *   If task is `reason`, `synthesize`, `creative` → use a large, powerful model (e.g., Sonnet, GPT-4o, Gemini-Pro).
-*   **Safety Guard**: If the chosen small model returns low confidence or an error, automatically retry the request with a stronger model. Never silently downgrade quality.
-*   **Benefit**: 60–80% cost reduction on simple tasks.
+- Candidates for a smaller, cheaper model: formatting, extraction, classification, short summarisation.
+- Usually keep on the stronger model: reasoning, synthesis, open-ended generation.
 
-### 2.6. Build Prompt (Prompt Assembly Template)
+Name models in your configuration, not in code or documents, so routing survives model releases. Record the date prices and tiers were checked beside the configuration. Re-check when a provider releases a model, changes pricing, or at least quarterly; treat an older routing table as stale and re-measure before trusting its saving. Safety guard: on low confidence, malformed output, or error, retry on the stronger model, and log the retry. If retries erase the saving for a task type, move that task type back.
 
-Construct the final prompt using a minimal, structured template. Avoid filler or unnecessary explanations.
+### 2.6 Build the prompt
 
-*   **Minimal Structure Example**:
-    ```
-    [SYS — cached]
-    
-    Context:
-    {pruned_context_1200_tokens_max}
-    
-    State:
-    {facts + constraints (JSON)}
-    
-    Task:
-    {compressed_user_input}
-    ```
-*   **Principle**: Every line you don't send saves tokens. Only include components that directly contribute to the LLM's understanding and task execution.
-
-### 2.7. Compress (Linguistic Compression - Last-Mile Only)
-
-Apply linguistic compression (like Caveman Ultra) only to the `Task` portion of the prompt, and only right before the API call.
-
-*   **Rules**: Abbreviate, strip conjunctions, use arrows for causality (X → Y), use fragments. (Refer to `SKILL.md` for full Caveman Ultra rules).
-*   **Strict Exclusions**: **NEVER** compress:
-    *   Code (breaks syntax)
-    *   JSON schema (breaks parsing)
-    *   Legal/safety text (liability risk)
-    *   URLs, identifiers
-*   **Benefit**: ~15% token reduction on prose prompts, applied surgically to prevent errors.
-
-### 2.8. Call LLM
-
-Send the optimized prompt to the selected LLM via its API.
-
-### 2.9. Measure (Non-Optional)
-
-Implement robust tracking and alerting for every LLM interaction. Without measurement, optimizations are blind.
-
-*   **Track per request**: `tokens_in`, `tokens_out`, `latency_ms`, `cache_hit_rate (%)`, `retrieval_tokens_before / after`, `cost_usd`.
-*   **Alerts**: Set up alerts for:
-    *   Context >1500 tokens (investigate retrieval).
-    *   Cache hit rate <70% (check static block design).
-    *   Cost spike >20% vs. baseline (debug compression/routing).
-
-### 2.10. Update State (Stateful Memory)
-
-After the LLM response, update the `State` based on new information or task progression.
-
-*   **When to regenerate**: If contradiction detected, after ≥5 turns, or if summary token cost > fresh state token cost.
-*   **Why**: Maintain an accurate, structured representation of the conversation's context for future turns.
-
----
-
-## 3. Integration with Manus Agents
-
-Manus agents can directly utilize the Token-Diet skill. When you invoke the skill, the agent will apply the defined strategies to optimize your prompt.
-
-**Example Usage within Manus:**
+Use a minimal, structured template:
 
 ```
-/token-diet Analyze the provided log data for anomalies and summarize key findings concisely.
+[SYS — static, cacheable]
+
+Context:
+{pruned context, within the task budget}
+
+State:
+{facts + constraints, structured}
+
+Task:
+{the request}
 ```
 
-Behind the scenes, Manus will apply the v3.0 pipeline: pruning context, checking cache, routing to an appropriate model, building the prompt, and compressing the task instruction before calling the LLM.
+Every line you do not send saves tokens. Only include components that change the answer. Start from [templates/example_template.txt](templates/example_template.txt) and adapt it to your stack.
 
----
+### 2.7 Compress prose, last
 
-## 4. Integration with Claude and Other LLMs (via PCodec/Gateway)
+Shorten ordinary prose only, right before the call: remove filler, state the output format once and exactly, prefer direct verbs.
 
-For direct integration with LLMs like Claude, implement a gateway or orchestration layer that sits between your application and the LLM API. This gateway will execute the Token-Diet v3.0 pipeline.
+Never compress or rewrite:
 
-1.  **Implement a Gateway**: Develop a proxy service to intercept and transform prompts.
-2.  **Apply PCodec Rules**: Define short codes (e.g., `R1` for a rule, `S1` for a schema) that the gateway expands into full, optimized instructions or JSON schemas before sending to the LLM.
-3.  **Orchestrate Techniques**: The gateway manages caching, pruning, routing, and stateful memory before the prompt reaches the LLM.
+- Code, which breaks syntax
+- JSON schemas or other structured formats, which break parsing
+- Legal, safety, or compliance text
+- URLs, identifiers, numbers, or quoted text where exact wording matters
 
-**Example Prompt (sent from your application to the gateway):**
+Compression that changes meaning is not a saving. When in doubt, keep the original text and save tokens by pruning context instead.
 
-```
-User: R1: Analyze data. Summarize. S1: JSON output.
-```
+### 2.8 Call the model
 
-(The gateway expands `R1` into a Caveman Ultra compressed instruction and `S1` into a full JSON schema, then applies other Token-Diet steps before forwarding to the LLM.)
+Send the assembled prompt to the routed model. Log which model handled the request, including any retry.
 
----
+### 2.9 Measure
 
-## 5. Common Mistakes to Avoid
+Without measurement, optimisation is blind. Track per request, where your provider exposes the fields:
 
-*   **Skipping Measurement**: You can't optimize what you don't measure. Instrument everything from day one.
-*   **Compressing Structured Data**: Never apply linguistic compression to code, JSON, or legal text; it leads to syntax errors or semantic loss.
-*   **Over-Pruning**: Aggressive pruning without quality checks can lead to hallucinations. Always keep sufficient context (e.g., ≥1200 tokens) and test quality.
-*   **Caching Everything**: Cache only truly static blocks; dynamic context needs to be fresh.
-*   **Ignoring Guardrails**: Always allow for retries on stronger models if a cheaper model fails, and rebuild state if contradictions arise.
+- `tokens_in`, `tokens_out`
+- `latency_ms`
+- `cache_hit_rate`
+- `retrieval_tokens_before / after`
+- `model_used`, including retries
+- `cost_usd`
+- Which pipeline steps were active
 
-By diligently applying Token-Diet v3.0, you can achieve a highly efficient, cost-effective, and robust LLM system.
+Compare the same workload with and without each step. Report quality beside cost: keep a fixed set of representative questions with known-good answers, or score a sample of real traffic, and rerun it after each change. Set alert thresholds — context size, cache hit rate, cost per request — from your own baseline, not from another system's numbers.
+
+### 2.10 Update state
+
+Carry conversation state as structured data — facts, constraints, open tasks — instead of resending a growing prose summary. Regenerate state when facts change or contradict it. If state and history disagree, rebuild state from the source records.
+
+## 3. Using Token-Diet with an agent
+
+[SKILL.md](SKILL.md) is the slim core, written as a skill specification. Load it in any agent framework that supports skill-style instruction files, and invoke it only for cost work: cutting an LLM bill, or reviewing a pipeline for cost waste. It is deliberately not triggered by long context alone, because loading the skill itself costs tokens on every invocation. This reference file is loaded only when a step is being implemented or tuned. The agent applies the pipeline as instructions; it does not install code.
+
+## 4. Using Token-Diet in a gateway or orchestration layer
+
+Apply the pipeline where prompts are assembled, so every caller benefits without changing application code:
+
+1. Prune retrieved context before assembly.
+2. Keep static instruction and schema blocks identical so provider caching can reuse them.
+3. Route by task difficulty, with a retry guard on the stronger model.
+4. Log the measurement fields for every request.
+
+Short internal codes for repeated instructions or schemas can help your own callers write less, but they save nothing at the model unless the expanded prompt itself is shorter or cacheable. Judge the gateway by the tokens, cost, latency, and quality it logs, not by how terse its input syntax looks.
+
+## 5. Using Token-Diet manually
+
+Use the pipeline as a checklist when writing or reviewing a prompt: prune the context, separate static from dynamic text, check the task really needs the largest model, compress the prose last, and measure the result.
+
+## 6. Common mistakes
+
+- Skipping measurement: you cannot optimise what you do not measure. Instrument from the first change.
+- Compressing structured data: never compress code, schemas, or legal text.
+- Pruning to a copied token cap: set the budget from the task and test quality on pruned context.
+- Caching everything: cache only truly static blocks; dynamic context must stay fresh.
+- Summarising too early: structured state first; regenerate on contradiction.
+- Routing without a guard: always allow retry on the stronger model, and count retries in the cost.
+- Adding percentages together: tokens, cost per token, and latency are separate savings. Report each on its own, with the workload described.
+
+## Status and limitations
+
+- Document-only: no code, tests, or benchmark suite are included yet.
+- No measured reduction, latency, or cost figures are claimed. Earlier versions of these documents quoted target ranges; those were not backed by published measurements and have been removed pending real benchmarks.
+- Results vary by workload, model, tokenizer, and provider caching behaviour.
+- Contributions of reproducible benchmarks — workload description, before-and-after token counts, cost, latency, and a quality check — are especially welcome.
